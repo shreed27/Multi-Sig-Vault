@@ -15,13 +15,29 @@ type Vault = {
   bump: number;
   signers: string[];
   createdAt: string;
-  proposals: Map<number, unknown>;
+  proposals: Map<number, Proposal>;
   data: Record<string, string>;
+};
+
+type ProposalStatus = "pending" | "executed" | "cancelled";
+type ProposalAction = "transfer" | "set_data" | "memo";
+
+type Proposal = {
+  id: number;
+  vaultId: string;
+  proposer: string;
+  action: ProposalAction;
+  params: Record<string, unknown>;
+  status: ProposalStatus;
+  signatures: Array<{ signer: string; createdAt: string }>;
+  createdAt: string;
+  executedAt?: string;
 };
 
 const vaultsById = new Map<string, Vault>();
 const vaultIdByAddress = new Map<string, string>();
 let nextVaultId = 1;
+let nextProposalId = 1;
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -54,6 +70,49 @@ function deriveVaultPda(sortedSignerAddresses: string[]): { address: string; bum
   );
 
   return { address: pda.toBase58(), bump };
+}
+
+function getVault(req: Request, res: Response): Vault | null {
+  const vault = vaultsById.get(req.params.vaultId);
+  if (!vault) {
+    res.status(404).json({ error: "Vault not found" });
+    return null;
+  }
+  return vault;
+}
+
+function validateActionAndParams(
+  actionRaw: unknown,
+  paramsRaw: unknown,
+): { ok: true; action: ProposalAction; params: Record<string, unknown> } | { ok: false } {
+  if (typeof actionRaw !== "string") return { ok: false };
+  if (typeof paramsRaw !== "object" || paramsRaw === null || Array.isArray(paramsRaw)) return { ok: false };
+
+  const action = actionRaw as ProposalAction;
+  const params = paramsRaw as Record<string, unknown>;
+
+  if (action === "transfer") {
+    const to = normalizePubkey(params.to);
+    const amount = params.amount;
+    if (!to) return { ok: false };
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return { ok: false };
+    return { ok: true, action, params: { to, amount } };
+  }
+
+  if (action === "set_data") {
+    const key = asNonEmptyString(params.key);
+    const value = asNonEmptyString(params.value);
+    if (!key || !value) return { ok: false };
+    return { ok: true, action, params: { key, value } };
+  }
+
+  if (action === "memo") {
+    const content = asNonEmptyString(params.content);
+    if (!content) return { ok: false };
+    return { ok: true, action, params: { content } };
+  }
+
+  return { ok: false };
 }
 
 app.post("/api/vault/create", (req: Request, res: Response) => {
@@ -111,8 +170,8 @@ app.post("/api/vault/create", (req: Request, res: Response) => {
 });
 
 app.get("/api/vault/:vaultId", (req: Request, res: Response) => {
-  const vault = vaultsById.get(req.params.vaultId);
-  if (!vault) return res.status(404).json({ error: "Vault not found" });
+  const vault = getVault(req, res);
+  if (!vault) return;
 
   return res.status(200).json({
     id: vault.id,
@@ -124,6 +183,63 @@ app.get("/api/vault/:vaultId", (req: Request, res: Response) => {
     proposalCount: vault.proposals.size,
     createdAt: vault.createdAt,
   });
+});
+
+app.post("/api/vault/:vaultId/propose", (req: Request, res: Response) => {
+  const vault = getVault(req, res);
+  if (!vault) return;
+
+  const proposer = normalizePubkey(req.body?.proposer);
+  if (!proposer) return res.status(400).json({ error: "Invalid inputs" });
+  if (!vault.signers.includes(proposer)) return res.status(403).json({ error: "Not a vault signer" });
+
+  const validated = validateActionAndParams(req.body?.action, req.body?.params);
+  if (!validated.ok) return res.status(400).json({ error: "Invalid action or params" });
+
+  const proposal: Proposal = {
+    id: nextProposalId++,
+    vaultId: vault.id,
+    proposer,
+    action: validated.action,
+    params: validated.params,
+    status: "pending",
+    signatures: [],
+    createdAt: nowIso(),
+  };
+
+  vault.proposals.set(proposal.id, proposal);
+  return res.status(201).json(proposal);
+});
+
+app.get("/api/vault/:vaultId/proposals", (req: Request, res: Response) => {
+  const vault = getVault(req, res);
+  if (!vault) return;
+
+  const statusFilter = req.query.status;
+  if (statusFilter !== undefined) {
+    if (statusFilter !== "pending" && statusFilter !== "executed" && statusFilter !== "cancelled") {
+      return res.status(400).json({ error: "Invalid status filter" });
+    }
+  }
+
+  const proposals = [...vault.proposals.values()]
+    .filter((p) => (statusFilter ? p.status === statusFilter : true))
+    .sort((a, b) => a.id - b.id);
+
+  return res.status(200).json(proposals);
+});
+
+app.get("/api/vault/:vaultId/proposals/:proposalId", (req: Request, res: Response) => {
+  const vault = getVault(req, res);
+  if (!vault) return;
+
+  const proposalId = Number(req.params.proposalId);
+  if (!Number.isInteger(proposalId)) return res.status(404).json({ error: "Not found" });
+
+  const proposal = vault.proposals.get(proposalId);
+  if (!proposal) return res.status(404).json({ error: "Not found" });
+
+  return res.status(200).json(proposal);
 });
 
 app.get("/health", (_req, res) => res.status(200).json({ ok: true }));
