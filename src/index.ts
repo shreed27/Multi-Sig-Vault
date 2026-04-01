@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import express, { type Request, type Response } from "express";
+import bs58 from "bs58";
+import nacl from "tweetnacl";
 import { PublicKey } from "@solana/web3.js";
 
 const PROGRAM_ID = new PublicKey("11111111111111111111111111111111");
@@ -81,6 +83,11 @@ function getVault(req: Request, res: Response): Vault | null {
   return vault;
 }
 
+function proposalToResponse(proposal: Proposal) {
+  const { executedAt, ...rest } = proposal;
+  return executedAt ? { ...rest, executedAt } : rest;
+}
+
 function validateActionAndParams(
   actionRaw: unknown,
   paramsRaw: unknown,
@@ -113,6 +120,22 @@ function validateActionAndParams(
   }
 
   return { ok: false };
+}
+
+function verifyEd25519Signature(args: {
+  signer: string;
+  signature: string;
+  message: string;
+}): boolean {
+  try {
+    const signerKey = new PublicKey(args.signer);
+    const signatureBytes = bs58.decode(args.signature);
+    if (signatureBytes.length !== nacl.sign.signatureLength) return false;
+    const messageBytes = new TextEncoder().encode(args.message);
+    return nacl.sign.detached.verify(messageBytes, signatureBytes, signerKey.toBytes());
+  } catch {
+    return false;
+  }
 }
 
 app.post("/api/vault/create", (req: Request, res: Response) => {
@@ -208,7 +231,7 @@ app.post("/api/vault/:vaultId/propose", (req: Request, res: Response) => {
   };
 
   vault.proposals.set(proposal.id, proposal);
-  return res.status(201).json(proposal);
+  return res.status(201).json(proposalToResponse(proposal));
 });
 
 app.get("/api/vault/:vaultId/proposals", (req: Request, res: Response) => {
@@ -226,7 +249,7 @@ app.get("/api/vault/:vaultId/proposals", (req: Request, res: Response) => {
     .filter((p) => (statusFilter ? p.status === statusFilter : true))
     .sort((a, b) => a.id - b.id);
 
-  return res.status(200).json(proposals);
+  return res.status(200).json(proposals.map(proposalToResponse));
 });
 
 app.get("/api/vault/:vaultId/proposals/:proposalId", (req: Request, res: Response) => {
@@ -239,7 +262,92 @@ app.get("/api/vault/:vaultId/proposals/:proposalId", (req: Request, res: Respons
   const proposal = vault.proposals.get(proposalId);
   if (!proposal) return res.status(404).json({ error: "Not found" });
 
-  return res.status(200).json(proposal);
+  return res.status(200).json(proposalToResponse(proposal));
+});
+
+app.post("/api/vault/:vaultId/proposals/:proposalId/approve", (req: Request, res: Response) => {
+  const vault = vaultsById.get(req.params.vaultId);
+  const proposalId = Number(req.params.proposalId);
+  if (!vault || !Number.isInteger(proposalId)) {
+    return res.status(404).json({ error: "Vault or proposal not found" });
+  }
+
+  const proposal = vault.proposals.get(proposalId);
+  if (!proposal) return res.status(404).json({ error: "Vault or proposal not found" });
+
+  if (proposal.status === "executed") return res.status(409).json({ error: "Proposal already executed" });
+  if (proposal.status === "cancelled") return res.status(409).json({ error: "Proposal already cancelled" });
+
+  const signer = normalizePubkey(req.body?.signer);
+  const signature = asNonEmptyString(req.body?.signature);
+  if (!signer || !signature) return res.status(400).json({ error: "Invalid signature" });
+  if (!vault.signers.includes(signer)) return res.status(403).json({ error: "Not a vault signer" });
+
+  if (proposal.signatures.some((s) => s.signer === signer)) {
+    return res.status(409).json({ error: "Already signed" });
+  }
+
+  const ok = verifyEd25519Signature({
+    signer,
+    signature,
+    message: `approve:${proposal.id}`,
+  });
+  if (!ok) return res.status(400).json({ error: "Invalid signature" });
+
+  proposal.signatures.push({ signer, createdAt: nowIso() });
+
+  if (proposal.signatures.length >= vault.threshold) {
+    proposal.status = "executed";
+    proposal.executedAt = nowIso();
+
+    if (proposal.action === "set_data") {
+      const key = proposal.params.key;
+      const value = proposal.params.value;
+      if (typeof key === "string" && typeof value === "string") {
+        vault.data[key] = value;
+      }
+    }
+  }
+
+  return res.status(200).json(proposalToResponse(proposal));
+});
+
+app.post("/api/vault/:vaultId/proposals/:proposalId/cancel", (req: Request, res: Response) => {
+  const vault = getVault(req, res);
+  if (!vault) return;
+
+  const proposalId = Number(req.params.proposalId);
+  if (!Number.isInteger(proposalId)) return res.status(404).json({ error: "Not found" });
+
+  const proposal = vault.proposals.get(proposalId);
+  if (!proposal) return res.status(404).json({ error: "Not found" });
+
+  if (proposal.status === "executed") return res.status(409).json({ error: "Proposal already executed" });
+  if (proposal.status === "cancelled") return res.status(409).json({ error: "Proposal already cancelled" });
+
+  const signer = normalizePubkey(req.body?.signer);
+  const signature = asNonEmptyString(req.body?.signature);
+  if (!signer || !signature) return res.status(400).json({ error: "Invalid signature" });
+
+  if (signer !== proposal.proposer) {
+    return res.status(403).json({ error: "Only the proposer can cancel" });
+  }
+
+  const ok = verifyEd25519Signature({
+    signer,
+    signature,
+    message: `cancel:${proposal.id}`,
+  });
+  if (!ok) return res.status(400).json({ error: "Invalid signature" });
+
+  proposal.status = "cancelled";
+  return res.status(200).json(proposalToResponse(proposal));
+});
+
+app.get("/api/vault/:vaultId/data", (req: Request, res: Response) => {
+  const vault = getVault(req, res);
+  if (!vault) return;
+  return res.status(200).json({ data: vault.data });
 });
 
 app.get("/health", (_req, res) => res.status(200).json({ ok: true }));
